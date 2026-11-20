@@ -66,6 +66,71 @@ jobs:
           sudo systemctl enable ssh || true
           sudo systemctl restart ssh || sudo service ssh restart || sudo /usr/sbin/sshd
 
+          # Konfigurasi persistent session (tmux) + perintah /new & /out
+          cat << 'EOF_TMUX' | sudo tee /root/.tmux.conf >/dev/null
+          set -g mouse on
+          set -g history-limit 50000
+          set -g default-terminal "screen-256color"
+          set -s set-clipboard on
+          set -g status-style "bg=#1a1b26,fg=#7dcfff"
+          set -g status-left " [VPS:#S] "
+          set -g status-left-length 30
+          set -g status-right " /new = sesi baru | /out = keluar (sesi tetap jalan) "
+          set -g status-right-length 60
+          EOF_TMUX
+
+          cat << 'EOF_ATTACH' | sudo tee /usr/local/bin/vps-attach >/dev/null
+          #!/usr/bin/env bash
+          STATE_FILE="/tmp/vps_current_session"
+          SESS="vps-1"
+          if [ -f "$STATE_FILE" ]; then
+            SAVED="$(tr -d '[:space:]' < "$STATE_FILE")"
+            if [ -n "$SAVED" ]; then
+              SESS="$SAVED"
+            fi
+          fi
+          if tmux has-session -t "$SESS" 2>/dev/null; then
+            exec tmux attach-session -t "$SESS"
+          fi
+          EXISTING="$(tmux list-sessions -F '#S' 2>/dev/null | head -n 1)"
+          if [ -n "$EXISTING" ]; then
+            echo "$EXISTING" > "$STATE_FILE"
+            exec tmux attach-session -t "$EXISTING"
+          fi
+          echo "$SESS" > "$STATE_FILE"
+          exec tmux new-session -s "$SESS"
+          EOF_ATTACH
+          sudo chmod +x /usr/local/bin/vps-attach
+
+          cat << 'EOF_NEW' | sudo tee /new >/dev/null
+          #!/usr/bin/env bash
+          STATE_FILE="/tmp/vps_current_session"
+          N=1
+          while tmux has-session -t "vps-${N}" 2>/dev/null; do
+            N=$((N + 1))
+          done
+          NEW_SESS="vps-${N}"
+          tmux new-session -d -s "$NEW_SESS"
+          echo "$NEW_SESS" > "$STATE_FILE"
+          if [ -n "$TMUX" ]; then
+            tmux switch-client -t "$NEW_SESS"
+            tmux display-message "Sesi baru aktif: ${NEW_SESS}"
+          else
+            exec tmux attach-session -t "$NEW_SESS"
+          fi
+          EOF_NEW
+          sudo chmod +x /new
+
+          cat << 'EOF_OUT' | sudo tee /out >/dev/null
+          #!/usr/bin/env bash
+          if [ -n "$TMUX" ]; then
+            tmux detach-client
+          else
+            exit 0
+          fi
+          EOF_OUT
+          sudo chmod +x /out
+
       - name: Install Antigravity CLI (No Snap)
         run: |
           set -e
