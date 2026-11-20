@@ -1,0 +1,96 @@
+name: Temporary Ubuntu 22.04 VPS (6 Hours + Tailscale)
+
+on:
+  workflow_dispatch:
+    inputs:
+      hostname:
+        description: 'Tailscale Hostname'
+        required: true
+        default: 'gh-vps-ubuntu22'
+      ssh_pubkey:
+        description: 'Client SSH Public Key (optional)'
+        required: false
+        default: ''
+      ssh_pass:
+        description: 'Fallback SSH Password'
+        required: false
+        default: 'vps12345'
+      ts_auth_key:
+        description: 'Tailscale Auth Key'
+        required: true
+
+jobs:
+  vps:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Setup OpenSSH Server & Credentials
+        env:
+          SSH_PUBKEY: ${{ github.event.inputs.ssh_pubkey }}
+          SSH_PASS: ${{ github.event.inputs.ssh_pass }}
+        run: |
+          set -e
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server curl ca-certificates tmux htop net-tools
+
+          PASS_VAL="${SSH_PASS:-vps12345}"
+          echo "runner:${PASS_VAL}" | sudo chpasswd
+          echo "root:${PASS_VAL}" | sudo chpasswd
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          if [ -n "$SSH_PUBKEY" ]; then
+            echo "$SSH_PUBKEY" >> "$HOME/.ssh/authorized_keys"
+            chmod 600 "$HOME/.ssh/authorized_keys"
+            sudo mkdir -p /root/.ssh
+            sudo chmod 700 /root/.ssh
+            echo "$SSH_PUBKEY" | sudo tee -a /root/.ssh/authorized_keys >/dev/null
+            sudo chmod 600 /root/.ssh/authorized_keys
+          fi
+
+          sudo mkdir -p /run/sshd
+          sudo sed -i 's/^#*Port .*/Port 22/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#*PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#*PubkeyAuthentication .*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#*PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config
+          if ! grep -q '^PasswordAuthentication yes' /etc/ssh/sshd_config; then
+            echo 'PasswordAuthentication yes' | sudo tee -a /etc/ssh/sshd_config >/dev/null
+          fi
+          if ! grep -q '^PubkeyAuthentication yes' /etc/ssh/sshd_config; then
+            echo 'PubkeyAuthentication yes' | sudo tee -a /etc/ssh/sshd_config >/dev/null
+          fi
+          sudo systemctl enable ssh || true
+          sudo systemctl restart ssh || sudo service ssh restart || sudo /usr/sbin/sshd
+
+      - name: Install & Connect Tailscale
+        env:
+          TS_AUTH_KEY: ${{ github.event.inputs.ts_auth_key }}
+          VPS_HOSTNAME: ${{ github.event.inputs.hostname }}
+        run: |
+          set -e
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo systemctl enable --now tailscaled || (sudo nohup tailscaled >/tmp/tailscaled.log 2>&1 & sleep 3)
+          sudo tailscale up --authkey="${TS_AUTH_KEY}" --hostname="${VPS_HOSTNAME}" --ssh --accept-routes --reset
+          sleep 2
+          echo "========================================"
+          echo "VPS Ubuntu 22.04 Connected to Tailscale!"
+          echo "Hostname : ${VPS_HOSTNAME}"
+          echo "IPv4     : $(tailscale ip -4 | head -n 1)"
+          echo "SSH Port : 22"
+          echo "========================================"
+
+      - name: Keep VPS Alive (Up to 6 Hours)
+        run: |
+          echo "VPS aktif sampai ~6 jam. Untuk mematikan dari dalam VPS jalankan: touch /tmp/stop_vps"
+          END_TIME=$(( $(date +%s) + 21300 ))
+          while [ $(date +%s) -lt $END_TIME ]; do
+            if [ -f /tmp/stop_vps ]; then
+              echo "Stop signal /tmp/stop_vps terdeteksi. Mematikan VPS..."
+              break
+            fi
+            if ! pgrep -x sshd >/dev/null 2>&1; then
+              sudo service ssh restart || sudo /usr/sbin/sshd || true
+            fi
+            sleep 30
+          done
+          sudo tailscale logout || true
