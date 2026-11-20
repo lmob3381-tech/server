@@ -46,6 +46,7 @@ jobs:
             sudo chmod 700 /root/.ssh
             echo "$SSH_PUBKEY" | sudo tee -a /root/.ssh/authorized_keys >/dev/null
             sudo chmod 600 /root/.ssh/authorized_keys
+            sudo chown -R root:root /root/.ssh
           fi
 
           sudo mkdir -p /run/sshd
@@ -59,8 +60,30 @@ jobs:
           if ! grep -q '^PubkeyAuthentication yes' /etc/ssh/sshd_config; then
             echo 'PubkeyAuthentication yes' | sudo tee -a /etc/ssh/sshd_config >/dev/null
           fi
+          if ! grep -q '^PermitRootLogin yes' /etc/ssh/sshd_config; then
+            echo 'PermitRootLogin yes' | sudo tee -a /etc/ssh/sshd_config >/dev/null
+          fi
           sudo systemctl enable ssh || true
           sudo systemctl restart ssh || sudo service ssh restart || sudo /usr/sbin/sshd
+
+      - name: Install Antigravity CLI (No Snap)
+        run: |
+          set -e
+          sudo -H bash -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+          AGY_BIN=""
+          for p in /root/.local/bin/agy "$HOME/.local/bin/agy" /usr/local/bin/agy; do
+            if [ -x "$p" ]; then
+              AGY_BIN="$p"
+              break
+            fi
+          done
+          if [ -n "$AGY_BIN" ] && [ "$AGY_BIN" != "/usr/local/bin/agy" ]; then
+            sudo ln -sf "$AGY_BIN" /usr/local/bin/agy
+          fi
+          echo 'export PATH="/root/.local/bin:$HOME/.local/bin:/usr/local/bin:$PATH"' | sudo tee /etc/profile.d/antigravity.sh >/dev/null
+          sudo chmod +x /etc/profile.d/antigravity.sh
+          grep -q '/root/.local/bin' /root/.bashrc 2>/dev/null || echo 'export PATH="/root/.local/bin:$HOME/.local/bin:/usr/local/bin:$PATH"' | sudo tee -a /root/.bashrc >/dev/null
+          agy --version || /usr/local/bin/agy --version || true
 
       - name: Install & Connect Tailscale
         env:
