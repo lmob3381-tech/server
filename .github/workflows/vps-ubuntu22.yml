@@ -158,7 +158,7 @@ jobs:
           set -e
           curl -fsSL https://tailscale.com/install.sh | sh
           sudo systemctl enable --now tailscaled || (sudo nohup tailscaled >/tmp/tailscaled.log 2>&1 & sleep 3)
-          sudo tailscale up --authkey="${TS_AUTH_KEY}" --hostname="${VPS_HOSTNAME}" --ssh --accept-routes --reset
+          sudo tailscale up --authkey="${TS_AUTH_KEY}" --hostname="${VPS_HOSTNAME}" --accept-routes --reset
           sleep 2
           echo "========================================"
           echo "VPS Ubuntu 22.04 Connected to Tailscale!"
