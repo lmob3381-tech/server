@@ -66,7 +66,6 @@ jobs:
           sudo systemctl enable ssh || true
           sudo systemctl restart ssh || sudo service ssh restart || sudo /usr/sbin/sshd
 
-          # Konfigurasi persistent session (tmux) + perintah /new & /out
           cat << 'EOF_TMUX' | sudo tee /root/.tmux.conf >/dev/null
           set -g mouse on
           set -g history-limit 50000
