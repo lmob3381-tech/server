@@ -1,0 +1,73 @@
+name: Temporary Windows 11 RDP (6 Hours + Tailscale)
+
+on:
+  workflow_dispatch:
+    inputs:
+      hostname:
+        description: 'Tailscale Hostname'
+        required: true
+        default: 'gh-rdp-win11'
+      rdp_user:
+        description: 'Windows RDP Username'
+        required: false
+        default: 'ilmi'
+      rdp_pass:
+        description: 'Windows RDP Password'
+        required: false
+        default: 'ilmi'
+      ts_auth_key:
+        description: 'Tailscale Auth Key'
+        required: true
+
+jobs:
+  rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Setup Windows RDP User & Enable Remote Desktop (Port 3389)
+        shell: powershell
+        env:
+          RDP_USER: ${{ github.event.inputs.rdp_user }}
+          RDP_PASS: ${{ github.event.inputs.rdp_pass }}
+        run: |
+          $u = if ($env:RDP_USER) { $env:RDP_USER } else { "ilmi" }
+          $p = if ($env:RDP_PASS) { $env:RDP_PASS } else { "ilmi" }
+
+          net user $u $p /add /y 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            net user $u $p
+          }
+          net localgroup Administrators $u /add 2>$null
+          net localgroup "Remote Desktop Users" $u /add 2>$null
+          Set-LocalUser -Name $u -PasswordNeverExpires $true -ErrorAction SilentlyContinue
+
+          Set-ItemProperty -Path 'HKLM:SystemCurrentControlSetControlTerminal Server' -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path 'HKLM:SystemCurrentControlSetControlTerminal ServerWinStationsRDP-Tcp' -Name "PortNumber" -Value 3389
+          Set-ItemProperty -Path 'HKLM:SystemCurrentControlSetControlTerminal ServerWinStationsRDP-Tcp' -Name "UserAuthentication" -Value 1
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Restart-Service TermService -Force -ErrorAction SilentlyContinue
+
+      - name: Install & Connect Tailscale
+        shell: powershell
+        env:
+          TS_AUTH_KEY: ${{ github.event.inputs.ts_auth_key }}
+          TS_HOSTNAME: ${{ github.event.inputs.hostname }}
+        run: |
+          $msiPath = "$env:TEMP	ailscale-setup.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msiPath -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList @("/i", $msiPath, "/quiet", "/norestart") -Wait
+          $tsBin = "C:Program FilesTailscale	ailscale.exe"
+          if (-not (Test-Path $tsBin)) {
+            throw "Tailscale binary tidak ditemukan setelah instalasi."
+          }
+          & $tsBin up --authkey="$env:TS_AUTH_KEY" --hostname="$env:TS_HOSTNAME" --unattended --accept-routes
+          & $tsBin status
+
+      - name: Keep RDP Alive (6 Hours)
+        shell: powershell
+        run: |
+          Write-Host "Windows RDP aktif di port 3389."
+          $end = (Get-Date).AddMinutes(348)
+          while ((Get-Date) -lt $end) {
+            Start-Sleep -Seconds 60
+          }
