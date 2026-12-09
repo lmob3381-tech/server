@@ -19,6 +19,10 @@ on:
         description: 'Tailscale Auth Key'
         required: true
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
   vps:
     runs-on: ubuntu-22.04
@@ -149,6 +153,392 @@ jobs:
           grep -q '/root/.local/bin' /root/.bashrc 2>/dev/null || echo 'export PATH="/root/.local/bin:$HOME/.local/bin:/usr/local/bin:$PATH"' | sudo tee -a /root/.bashrc >/dev/null
           agy --version || /usr/local/bin/agy --version || true
 
+      - name: Install & Start Web File Manager (Port 3000)
+        run: |
+          cat << 'EOF_WEB' | sudo tee /usr/local/bin/vps-file-server.py >/dev/null
+          import http.server
+          import json
+          import os
+          import shutil
+          import socketserver
+          import urllib.parse
+          from datetime import datetime
+
+          DEFAULT_DIR = "/root"
+          PORT = 3000
+
+          HTML_PAGE = """<!DOCTYPE html>
+          <html lang="id">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>VPS File Manager</title>
+            <style>
+              :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --green: #22c55e; --red: #ef4444; }
+              * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+              body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; }
+              .wrap { max-width: 900px; margin: 0 auto; }
+              .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
+              h1 { margin: 0; font-size: 20px; color: var(--accent); }
+              .pills { display: flex; flex-wrap: wrap; gap: 6px; }
+              .btn { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 13px; text-decoration: none; display: inline-flex; align-items: center; gap: 5px; }
+              .btn:hover { border-color: var(--accent); }
+              .btn-primary { background: #0284c7; border-color: #0284c7; font-weight: 600; }
+              .btn-danger { background: rgba(239,68,68,0.15); border-color: var(--red); color: #fca5a5; }
+              .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+              .dropzone { border: 2px dashed var(--border); border-radius: 10px; padding: 18px; text-align: center; cursor: pointer; transition: 0.2s; }
+              .dropzone.drag { border-color: var(--accent); background: rgba(56,189,248,0.08); }
+              .pathbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 13px; color: var(--muted); word-break: break-all; }
+              .progress-wrap { display: none; margin-top: 10px; background: #0f172a; border-radius: 8px; overflow: hidden; height: 10px; }
+              .progress-bar { height: 100%; width: 0%; background: var(--green); transition: width 0.15s; }
+              .status { margin-top: 8px; font-size: 13px; color: var(--muted); }
+              .list { width: 100%; border-collapse: collapse; }
+              .list th, .list td { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: left; font-size: 14px; }
+              .list th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+              .name-cell { word-break: break-all; }
+              .actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+              @media (max-width: 600px) { .hide-sm { display: none; } .btn { padding: 6px 9px; font-size: 12px; } }
+            </style>
+          </head>
+          <body>
+            <div class="wrap">
+              <div class="top">
+                <h1>VPS File Manager</h1>
+                <div class="pills">
+                  <button class="btn" onclick="goDir('/root')">~/ (/root)</button>
+                  <button class="btn" onclick="goDir('/home/runner')">/home/runner</button>
+                  <button class="btn" onclick="goDir('/tmp')">/tmp</button>
+                  <button class="btn" onclick="mkdirPrompt()">+ Folder</button>
+                </div>
+              </div>
+
+              <div class="card">
+                <div id="dropzone" class="dropzone" onclick="document.getElementById('fileInput').click()">
+                  <div style="font-size:15px;font-weight:600;margin-bottom:4px;">Tap atau Drop File ke Sini untuk Upload</div>
+                  <div style="font-size:12px;color:var(--muted);">File akan langsung tersimpan ke folder aktif saat ini</div>
+                  <input id="fileInput" type="file" multiple style="display:none" onchange="uploadFiles(this.files)" />
+                </div>
+                <div id="progWrap" class="progress-wrap"><div id="progBar" class="progress-bar"></div></div>
+                <div id="status" class="status">Siap.</div>
+              </div>
+
+              <div class="card">
+                <div class="pathbar">
+                  <div>Lokasi: <strong id="curPath" style="color:var(--text)">/root</strong></div>
+                  <button class="btn" onclick="goUp()">.. Naik</button>
+                </div>
+                <table class="list">
+                  <thead>
+                    <tr>
+                      <th>Nama</th>
+                      <th class="hide-sm">Ukuran</th>
+                      <th class="hide-sm">Diubah</th>
+                      <th style="text-align:right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <script>
+              var currentDir = "/root";
+              var parentDir = "/";
+
+              function fmtSize(bytes) {
+                if (bytes < 1024) return bytes + " B";
+                var units = ["KB", "MB", "GB", "TB"];
+                var i = -1;
+                do { bytes /= 1024; i++; } while (bytes >= 1024 && i < units.length - 1);
+                return bytes.toFixed(1) + " " + units[i];
+              }
+
+              function setStatus(msg) {
+                document.getElementById("status").textContent = msg;
+              }
+
+              function goDir(dir) {
+                fetch("/api/list?dir=" + encodeURIComponent(dir))
+                  .then(function(r) { return r.json(); })
+                  .then(function(data) {
+                    if (data.error) { setStatus("Error: " + data.error); return; }
+                    currentDir = data.dir;
+                    parentDir = data.parent;
+                    document.getElementById("curPath").textContent = currentDir;
+                    var tb = document.getElementById("tbody");
+                    tb.innerHTML = "";
+                    if (!data.items.length) {
+                      tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:20px;">Folder kosong</td></tr>';
+                      return;
+                    }
+                    data.items.forEach(function(item) {
+                      var tr = document.createElement("tr");
+                      var icon = item.isDir ? "[DIR] " : "";
+                      var fullPath = (currentDir === "/" ? "" : currentDir) + "/" + item.name;
+                      var tdName = document.createElement("td");
+                      tdName.className = "name-cell";
+                      if (item.isDir) {
+                        var a = document.createElement("a");
+                        a.href = "#";
+                        a.style.color = "var(--accent)";
+                        a.style.textDecoration = "none";
+                        a.style.fontWeight = "600";
+                        a.textContent = icon + item.name;
+                        a.onclick = function(e) { e.preventDefault(); goDir(fullPath); };
+                        tdName.appendChild(a);
+                      } else {
+                        tdName.textContent = item.name;
+                      }
+                      var tdSize = document.createElement("td");
+                      tdSize.className = "hide-sm";
+                      tdSize.textContent = item.isDir ? "-" : fmtSize(item.size);
+                      var tdTime = document.createElement("td");
+                      tdTime.className = "hide-sm";
+                      tdTime.textContent = item.mtime;
+                      var tdAct = document.createElement("td");
+                      var actDiv = document.createElement("div");
+                      actDiv.className = "actions";
+                      if (!item.isDir) {
+                        var dlBtn = document.createElement("a");
+                        dlBtn.className = "btn btn-primary";
+                        dlBtn.href = "/api/download?path=" + encodeURIComponent(fullPath);
+                        dlBtn.textContent = "Download";
+                        actDiv.appendChild(dlBtn);
+                      } else {
+                        var openBtn = document.createElement("button");
+                        openBtn.className = "btn";
+                        openBtn.textContent = "Buka";
+                        openBtn.onclick = function() { goDir(fullPath); };
+                        actDiv.appendChild(openBtn);
+                      }
+                      var delBtn = document.createElement("button");
+                      delBtn.className = "btn btn-danger";
+                      delBtn.textContent = "Hapus";
+                      delBtn.onclick = function() { deleteItem(fullPath, item.name); };
+                      actDiv.appendChild(delBtn);
+                      tdAct.appendChild(actDiv);
+                      tr.appendChild(tdName);
+                      tr.appendChild(tdSize);
+                      tr.appendChild(tdTime);
+                      tr.appendChild(tdAct);
+                      tb.appendChild(tr);
+                    });
+                  })
+                  .catch(function(err) { setStatus("Gagal memuat folder: " + err); });
+              }
+
+              function goUp() {
+                if (parentDir) goDir(parentDir);
+              }
+
+              function mkdirPrompt() {
+                var name = prompt("Nama folder baru:");
+                if (!name || !name.trim()) return;
+                fetch("/api/mkdir?dir=" + encodeURIComponent(currentDir) + "&name=" + encodeURIComponent(name.trim()), { method: "POST" })
+                  .then(function(r) { return r.json(); })
+                  .then(function(d) {
+                    if (d.error) setStatus("Error: " + d.error);
+                    else { setStatus("Folder dibuat."); goDir(currentDir); }
+                  });
+              }
+
+              function deleteItem(fullPath, name) {
+                if (!confirm("Hapus " + name + "?")) return;
+                fetch("/api/delete?path=" + encodeURIComponent(fullPath), { method: "POST" })
+                  .then(function(r) { return r.json(); })
+                  .then(function(d) {
+                    if (d.error) setStatus("Error: " + d.error);
+                    else { setStatus("Terhapus: " + name); goDir(currentDir); }
+                  });
+              }
+
+              function uploadFiles(files) {
+                if (!files || !files.length) return;
+                var list = Array.prototype.slice.call(files);
+                var idx = 0;
+                var pw = document.getElementById("progWrap");
+                var pb = document.getElementById("progBar");
+                pw.style.display = "block";
+
+                function next() {
+                  if (idx >= list.length) {
+                    pw.style.display = "none";
+                    pb.style.width = "0%";
+                    document.getElementById("fileInput").value = "";
+                    setStatus("Upload selesai (" + list.length + " file) ke " + currentDir);
+                    goDir(currentDir);
+                    return;
+                  }
+                  var f = list[idx++];
+                  setStatus("Mengupload (" + idx + "/" + list.length + "): " + f.name + "...");
+                  var xhr = new XMLHttpRequest();
+                  xhr.open("POST", "/api/upload?dir=" + encodeURIComponent(currentDir) + "&name=" + encodeURIComponent(f.name));
+                  xhr.upload.onprogress = function(e) {
+                    if (e.lengthComputable) {
+                      pb.style.width = Math.round((e.loaded / e.total) * 100) + "%";
+                    }
+                  };
+                  xhr.onload = function() { next(); };
+                  xhr.onerror = function() { setStatus("Gagal upload " + f.name); next(); };
+                  xhr.send(f);
+                }
+                next();
+              }
+
+              var dz = document.getElementById("dropzone");
+              dz.addEventListener("dragover", function(e) { e.preventDefault(); dz.classList.add("drag"); });
+              dz.addEventListener("dragleave", function() { dz.classList.remove("drag"); });
+              dz.addEventListener("drop", function(e) {
+                e.preventDefault();
+                dz.classList.remove("drag");
+                uploadFiles(e.dataTransfer.files);
+              });
+
+              goDir(currentDir);
+            </script>
+          </body>
+          </html>
+          """
+
+
+          class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+              daemon_threads = True
+
+
+          class FileHandler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, format, *args):
+                  pass
+
+              def _send_json(self, obj, code=200):
+                  data = json.dumps(obj).encode("utf-8")
+                  self.send_response(code)
+                  self.send_header("Content-Type", "application/json; charset=utf-8")
+                  self.send_header("Content-Length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+
+              def do_GET(self):
+                  parsed = urllib.parse.urlparse(self.path)
+                  qs = urllib.parse.parse_qs(parsed.query)
+
+                  if parsed.path == "/":
+                      body = HTML_PAGE.encode("utf-8")
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/html; charset=utf-8")
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+                      return
+
+                  if parsed.path == "/api/list":
+                      req_dir = qs.get("dir", [DEFAULT_DIR])[0] or DEFAULT_DIR
+                      target = os.path.abspath(req_dir)
+                      if not os.path.isdir(target):
+                          self._send_json({"error": "Folder tidak ditemukan"}, 404)
+                          return
+                      items = []
+                      try:
+                          for name in os.listdir(target):
+                              full = os.path.join(target, name)
+                              try:
+                                  st = os.stat(full)
+                                  items.append({
+                                      "name": name,
+                                      "isDir": os.path.isdir(full),
+                                      "size": st.st_size,
+                                      "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                                  })
+                              except Exception:
+                                  pass
+                      except Exception as e:
+                          self._send_json({"error": str(e)}, 500)
+                          return
+                      items.sort(key=lambda x: (not x["isDir"], x["name"].lower()))
+                      parent = os.path.dirname(target) if target != "/" else "/"
+                      self._send_json({"dir": target, "parent": parent, "items": items})
+                      return
+
+                  if parsed.path == "/api/download":
+                      req_path = qs.get("path", [""])[0]
+                      target = os.path.abspath(req_path)
+                      if not os.path.isfile(target):
+                          self._send_json({"error": "File tidak ditemukan"}, 404)
+                          return
+                      size = os.path.getsize(target)
+                      fname = os.path.basename(target).replace('"', "_")
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/octet-stream")
+                      self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                      self.send_header("Content-Length", str(size))
+                      self.end_headers()
+                      with open(target, "rb") as f:
+                          while True:
+                              chunk = f.read(65536)
+                              if not chunk:
+                                  break
+                              self.wfile.write(chunk)
+                      return
+
+                  self._send_json({"error": "Not found"}, 404)
+
+              def do_POST(self):
+                  parsed = urllib.parse.urlparse(self.path)
+                  qs = urllib.parse.parse_qs(parsed.query)
+
+                  if parsed.path == "/api/upload":
+                      req_dir = qs.get("dir", [DEFAULT_DIR])[0] or DEFAULT_DIR
+                      raw_name = qs.get("name", ["upload.bin"])[0] or "upload.bin"
+                      safe_name = os.path.basename(raw_name).replace("/", "_").replace(chr(92), "_")
+                      target_dir = os.path.abspath(req_dir)
+                      os.makedirs(target_dir, exist_ok=True)
+                      out_path = os.path.join(target_dir, safe_name)
+                      remaining = int(self.headers.get("Content-Length", "0") or "0")
+                      with open(out_path, "wb") as f:
+                          while remaining > 0:
+                              chunk = self.rfile.read(min(65536, remaining))
+                              if not chunk:
+                                  break
+                              f.write(chunk)
+                              remaining -= len(chunk)
+                      self._send_json({"ok": True, "path": out_path, "size": os.path.getsize(out_path)})
+                      return
+
+                  if parsed.path == "/api/mkdir":
+                      req_dir = qs.get("dir", [DEFAULT_DIR])[0] or DEFAULT_DIR
+                      name = os.path.basename((qs.get("name", [""])[0] or "").strip())
+                      if not name:
+                          self._send_json({"error": "Nama folder kosong"}, 400)
+                          return
+                      os.makedirs(os.path.join(os.path.abspath(req_dir), name), exist_ok=True)
+                      self._send_json({"ok": True})
+                      return
+
+                  if parsed.path == "/api/delete":
+                      req_path = qs.get("path", [""])[0]
+                      target = os.path.abspath(req_path)
+                      if target in ("/", "/root", "/home", "/home/runner"):
+                          self._send_json({"error": "Folder sistem tidak boleh dihapus"}, 400)
+                          return
+                      if os.path.isdir(target):
+                          shutil.rmtree(target)
+                      elif os.path.isfile(target):
+                          os.remove(target)
+                      self._send_json({"ok": True})
+                      return
+
+                  self._send_json({"error": "Not found"}, 404)
+
+
+          if __name__ == "__main__":
+              server = ThreadingHTTPServer(("0.0.0.0", PORT), FileHandler)
+              print(f"VPS Web File Manager running on http://0.0.0.0:{PORT}", flush=True)
+              server.serve_forever()
+          EOF_WEB
+          sudo chmod +x /usr/local/bin/vps-file-server.py
+          sudo nohup python3 /usr/local/bin/vps-file-server.py >/tmp/vps-web.log 2>&1 &
+          sleep 1
+          cat /tmp/vps-web.log || true
+
       - name: Install & Connect Tailscale
         env:
           TS_AUTH_KEY: ${{ github.event.inputs.ts_auth_key }}
@@ -159,11 +549,13 @@ jobs:
           sudo systemctl enable --now tailscaled || (sudo nohup tailscaled >/tmp/tailscaled.log 2>&1 & sleep 3)
           sudo tailscale up --authkey="${TS_AUTH_KEY}" --hostname="${VPS_HOSTNAME}" --accept-routes --reset
           sleep 2
+          TS_IP="$(tailscale ip -4 | head -n 1)"
           echo "========================================"
           echo "VPS Ubuntu 22.04 Connected to Tailscale!"
           echo "Hostname : ${VPS_HOSTNAME}"
-          echo "IPv4     : $(tailscale ip -4 | head -n 1)"
+          echo "IPv4     : $TS_IP"
           echo "SSH Port : 22"
+          echo "Web File : http://$TS_IP:3000"
           echo "========================================"
 
       - name: Keep VPS Alive (Up to 6 Hours)
@@ -177,6 +569,9 @@ jobs:
             fi
             if ! pgrep -x sshd >/dev/null 2>&1; then
               sudo service ssh restart || sudo /usr/sbin/sshd || true
+            fi
+            if ! pgrep -f /usr/local/bin/vps-file-server.py >/dev/null 2>&1; then
+              sudo nohup python3 /usr/local/bin/vps-file-server.py >/tmp/vps-web.log 2>&1 &
             fi
             sleep 30
           done
