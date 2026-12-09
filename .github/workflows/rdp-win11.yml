@@ -33,17 +33,28 @@ jobs:
           $u = if ($env:RDP_USER) { $env:RDP_USER } else { "ilmi" }
           $p = if ($env:RDP_PASS) { $env:RDP_PASS } else { "ilmi" }
 
-          net user $u $p /add /y 2>$null
-          if ($LASTEXITCODE -ne 0) {
+          # Matikan batas panjang/kompleksitas password Windows agar password singkat seperti 'ilmi' diterima
+          secedit /export /cfg C:\secpol.cfg | Out-Null
+          (Get-Content C:\secpol.cfg) -replace 'PasswordComplexity\s*=\s*1', 'PasswordComplexity = 0' -replace 'MinimumPasswordLength\s*=\s*\d+', 'MinimumPasswordLength = 1' | Set-Content C:\secpol.cfg
+          secedit /configure /db C:\Windows\security\local.sdb /cfg C:\secpol.cfg /areas SECURITYPOLICY | Out-Null
+          Remove-Item C:\secpol.cfg -Force -ErrorAction SilentlyContinue
+
+          $exists = Get-LocalUser -Name $u -ErrorAction SilentlyContinue
+          if ($exists) {
             net user $u $p
+          } else {
+            net user $u $p /add /y
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Gagal membuat/mengatur user RDP $u"
           }
           net localgroup Administrators $u /add 2>$null
           net localgroup "Remote Desktop Users" $u /add 2>$null
           Set-LocalUser -Name $u -PasswordNeverExpires $true -ErrorAction SilentlyContinue
 
-          Set-ItemProperty -Path 'HKLM:SystemCurrentControlSetControlTerminal Server' -Name "fDenyTSConnections" -Value 0
-          Set-ItemProperty -Path 'HKLM:SystemCurrentControlSetControlTerminal ServerWinStationsRDP-Tcp' -Name "PortNumber" -Value 3389
-          Set-ItemProperty -Path 'HKLM:SystemCurrentControlSetControlTerminal ServerWinStationsRDP-Tcp' -Name "UserAuthentication" -Value 1
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "PortNumber" -Value 3389
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
           Restart-Service TermService -Force -ErrorAction SilentlyContinue
 
@@ -53,10 +64,10 @@ jobs:
           TS_AUTH_KEY: ${{ github.event.inputs.ts_auth_key }}
           TS_HOSTNAME: ${{ github.event.inputs.hostname }}
         run: |
-          $msiPath = "$env:TEMP	ailscale-setup.msi"
+          $msiPath = "$env:TEMP\tailscale-setup.msi"
           Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msiPath -UseBasicParsing
           Start-Process msiexec.exe -ArgumentList @("/i", $msiPath, "/quiet", "/norestart") -Wait
-          $tsBin = "C:Program FilesTailscale	ailscale.exe"
+          $tsBin = "C:\Program Files\Tailscale\tailscale.exe"
           if (-not (Test-Path $tsBin)) {
             throw "Tailscale binary tidak ditemukan setelah instalasi."
           }
